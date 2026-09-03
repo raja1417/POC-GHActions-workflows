@@ -1,0 +1,193 @@
+name: Terraform Plan
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - terraform/**
+      - .github/workflows/terraform-*.yml
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to plan
+        type: choice
+        options: [dev, staging, prod]
+        default: dev
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+  security-events: write
+
+concurrency:
+  group: terraform-plan-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TF_VERSION: '1.9.8'
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+  ARM_USE_OIDC: 'true'
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: terraform
+
+jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: Check formatting
+        run: terraform fmt -check -recursive -diff
+      - name: Initialize without backend
+        run: terraform init -backend=false
+      - name: Validate configuration
+        run: terraform validate
+      - uses: terraform-linters/setup-tflint@v4
+      - name: Initialize TFLint
+        run: tflint --init
+      - name: Run TFLint
+        run: tflint --recursive --format compact
+
+  security-scan:
+    name: Security scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Checkov
+        id: checkov
+        uses: bridgecrewio/checkov-action@v12
+        continue-on-error: true
+        with:
+          directory: terraform/
+          output_format: cli,sarif
+          output_file_path: console,checkov.sarif
+      - name: Upload Checkov SARIF
+        if: always() && hashFiles('checkov.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: checkov.sarif
+          category: checkov-terraform
+      - name: Run Trivy
+        id: trivy
+        uses: aquasecurity/trivy-action@0.35.0
+        continue-on-error: true
+        with:
+          scan-type: config
+          scan-ref: terraform
+          format: sarif
+          output: trivy.sarif
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+      - name: Upload Trivy SARIF
+        if: always() && hashFiles('trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-terraform
+      - name: Enforce scan results
+        if: steps.checkov.outcome == 'failure' || steps.trivy.outcome == 'failure'
+        run: exit 1
+        working-directory: .
+
+  plan:
+    name: Plan (${{ inputs.environment || 'dev' }})
+    needs: [validate, security-scan]
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: Initialize backend
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=${{ vars.TFSTATE_CONTAINER }}" \
+            -backend-config="key=${{ inputs.environment || 'dev' }}.terraform.tfstate" \
+            -backend-config="use_oidc=true"
+      - name: Create plan
+        id: plan
+        continue-on-error: true
+        run: |
+          set +e
+          set -o pipefail
+          terraform plan -no-color -lock-timeout=5m -detailed-exitcode \
+            -var-file="envs/${{ inputs.environment || 'dev' }}.tfvars" \
+            -out=tfplan 2>&1 | tee plan.txt
+          code=${PIPESTATUS[0]}
+          if [[ "$code" -eq 1 ]]; then
+            exit 1
+          fi
+          exit 0
+      - name: Add plan to summary
+        if: always() && hashFiles('terraform/plan.txt') != ''
+        run: |
+          {
+            echo '## Terraform plan'
+            echo '```terraform'
+            cat plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Update pull request plan comment
+        if: github.event_name == 'pull_request' && always() && hashFiles('terraform/plan.txt') != ''
+        uses: actions/github-script@v7
+        env:
+          PLAN_FILE: terraform/plan.txt
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- terraform-plan-comment -->';
+            const plan = fs.readFileSync(process.env.PLAN_FILE, 'utf8').slice(-60000);
+            const body = `${marker}\n## Terraform plan (\`${{ inputs.environment || 'dev' }}\`)\n<details><summary>Show plan</summary>\n\n\`\`\`terraform\n${plan}\n\`\`\`\n</details>`;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              per_page: 100
+            });
+            const existing = comments.find(comment =>
+              comment.user.type === 'Bot' && comment.body.includes(marker)
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body
+              });
+            }
+      - name: Fail when planning failed
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
+      - name: Upload plan
+        if: steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ inputs.environment || 'dev' }}
+          path: terraform/tfplan
+          retention-days: 3

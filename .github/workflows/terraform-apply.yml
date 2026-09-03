@@ -1,0 +1,86 @@
+name: Terraform Apply
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - terraform/**
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to apply
+        type: choice
+        options: [dev, staging, prod]
+        default: dev
+      destroy:
+        description: Destroy managed infrastructure
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: terraform-apply-${{ inputs.environment || 'dev' }}
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: '1.9.8'
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+  ARM_USE_OIDC: 'true'
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: terraform
+
+jobs:
+  apply:
+    name: Apply (${{ inputs.environment || 'dev' }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: Initialize backend
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=${{ vars.TFSTATE_CONTAINER }}" \
+            -backend-config="key=${{ inputs.environment || 'dev' }}.terraform.tfstate" \
+            -backend-config="use_oidc=true"
+      - name: Create fresh plan
+        env:
+          DESTROY: ${{ inputs.destroy || false }}
+        run: |
+          destroy_flag=()
+          if [[ "$DESTROY" == "true" ]]; then
+            destroy_flag=(-destroy)
+          fi
+          terraform plan -lock-timeout=5m \
+            -var-file="envs/${{ inputs.environment || 'dev' }}.tfvars" \
+            "${destroy_flag[@]}" -out=tfplan
+      - name: Apply plan
+        run: terraform apply -auto-approve -lock-timeout=5m tfplan
+      - name: Add outputs to summary
+        run: |
+          {
+            echo '## Terraform outputs'
+            echo '```json'
+            terraform output -json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
