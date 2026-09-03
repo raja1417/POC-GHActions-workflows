@@ -1,0 +1,83 @@
+name: AKS Manifest Validation
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - charts/**
+      - k8s/**
+      - .github/workflows/aks-manifest-validation.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: aks-manifest-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.2
+      - name: Lint charts
+        run: |
+          shopt -s nullglob
+          charts=(charts/*/)
+          for chart in "${charts[@]}"; do
+            helm lint "$chart"
+          done
+      - name: Render manifests
+        run: |
+          mkdir -p rendered
+          shopt -s nullglob
+          charts=(charts/*/)
+          manifests=(k8s/*.yaml)
+          for chart in "${charts[@]}"; do
+            helm template "$(basename "$chart")" "$chart" \
+              > "rendered/$(basename "$chart").yaml"
+          done
+          if (( ${#manifests[@]} )); then
+            cp "${manifests[@]}" rendered/
+          fi
+      - name: Install kubeconform
+        env:
+          KUBECONFORM_VERSION: v0.6.7
+        run: |
+          curl --fail --location --silent --show-error \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar xz kubeconform
+          sudo install kubeconform /usr/local/bin/kubeconform
+      - name: Validate with kubeconform
+        if: hashFiles('rendered/*.yaml') != ''
+        run: kubeconform -strict -ignore-missing-schemas -summary rendered/
+      - name: Scan posture with Kubescape
+        if: hashFiles('rendered/*.yaml') != ''
+        id: kubescape
+        uses: kubescape/github-action@v3.0.21
+        continue-on-error: true
+        with:
+          files: rendered/
+          frameworks: nsa
+          format: sarif
+          outputFile: kubescape
+      - name: Upload Kubescape SARIF
+        if: always() && hashFiles('kubescape.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: kubescape.sarif
+          category: kubescape-manifests
+      - name: Scan manifests with Trivy
+        if: hashFiles('rendered/*.yaml') != ''
+        uses: aquasecurity/trivy-action@0.35.0
+        with:
+          scan-type: config
+          scan-ref: rendered
+          severity: CRITICAL,HIGH
+          exit-code: '1'
